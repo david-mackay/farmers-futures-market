@@ -16,6 +16,13 @@ function rowToUser(row: Record<string, unknown>): User {
     delivery_address: (row.delivery_address as string) ?? null,
     acreage: (row.acreage as number) ?? null,
     crops_produced: (row.crops_produced as string) ?? null,
+    stripe_customer_id: (row.stripe_customer_id as string) ?? null,
+    stripe_account_id: (row.stripe_account_id as string) ?? null,
+    // Default eligibility values are set in schema.sql; legacy rows that predate
+    // the migration would surface as undefined, hence the explicit fallback.
+    stripe_seller_eligible: !!(row.stripe_seller_eligible as number),
+    stripe_buyer_eligible:
+      row.stripe_buyer_eligible == null ? true : !!(row.stripe_buyer_eligible as number),
     created_at: row.created_at as string,
   };
 }

@@ -6,6 +6,7 @@ import {
   OrderStatus,
   FutureVoucher,
   UserRole,
+  PaymentRail,
 } from "../shared/types";
 import { getUserById } from "./user-service";
 import { JMD_PER_USD } from "../shared/constants";
@@ -35,6 +36,7 @@ function rowToOrder(row: Record<string, unknown>): Order {
     total_amount_usdc: (row.total_amount_usdc as number) ?? undefined,
     relist_source_order_id:
       (row.relist_source_order_id as string | null) ?? undefined,
+    payment_rail: (row.payment_rail as PaymentRail) ?? PaymentRail.CRYPTO,
     created_at: row.created_at as string,
   };
 }

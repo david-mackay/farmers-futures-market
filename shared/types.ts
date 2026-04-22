@@ -14,6 +14,48 @@ export enum UserRole {
   TRADER = 'TRADER',
 }
 
+/** Settlement rail an order travels on. */
+export enum PaymentRail {
+  CRYPTO = 'CRYPTO',
+  STRIPE = 'STRIPE',
+}
+
+/** Lifecycle kind for a Payment row. */
+export enum PaymentKind {
+  ESCROW_FUND = 'ESCROW_FUND',
+  RELEASE = 'RELEASE',
+  REFUND = 'REFUND',
+}
+
+export enum PaymentStatus {
+  PENDING = 'PENDING',
+  SUCCEEDED = 'SUCCEEDED',
+  FAILED = 'FAILED',
+  CANCELLED = 'CANCELLED',
+}
+
+/**
+ * One persisted record per rail-side operation:
+ * - Stripe: PaymentIntent / Transfer / Refund. external_id is the Stripe object id.
+ * - Crypto: USDC transfer. external_id is the Solana tx signature.
+ */
+export interface Payment {
+  id: string;
+  order_id: string;
+  rail: PaymentRail;
+  kind: PaymentKind;
+  status: PaymentStatus;
+  external_id?: string | null;
+  amount_units: number;
+  /** 'usd' for Stripe (cents), 'usdc' for crypto (USDC smallest unit). */
+  currency: string;
+  idempotency_key?: string | null;
+  user_id?: string | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 /** Jamaican crops from jamaican_crops.json (common_name in UPPER_SNAKE). */
 export enum CropType {
   ACKEE = 'ACKEE',
@@ -64,6 +106,14 @@ export interface User {
   acreage?: number | null;
   /** Farmer: crop types produced (e.g. "WHEAT,CORN"). */
   crops_produced?: string | null;
+  /** Stripe Customer id (buyer-side). Created lazily on first Stripe charge. */
+  stripe_customer_id?: string | null;
+  /** Stripe Connect Custom account id (seller-side). Created at onboarding. */
+  stripe_account_id?: string | null;
+  /** Webhook-driven from `account.updated`: payouts_enabled && charges_enabled. */
+  stripe_seller_eligible: boolean;
+  /** Default true; gated only if we explicitly suspend Stripe charging for this user. */
+  stripe_buyer_eligible: boolean;
   created_at: string;
 }
 
@@ -92,6 +142,8 @@ export interface Order {
   total_amount_usdc?: number | null;
   /** Optional source contract order id when this order is a relist/transfer listing. */
   relist_source_order_id?: string | null;
+  /** Settlement rail this order travels on. Defaults to CRYPTO for legacy rows. */
+  payment_rail: PaymentRail;
   created_at: string;
 }
 
