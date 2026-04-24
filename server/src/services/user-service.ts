@@ -140,3 +140,53 @@ export async function getAllUsers(): Promise<User[]> {
   const rows = (await db.all('SELECT * FROM users ORDER BY created_at')) as Record<string, unknown>[];
   return rows.map(rowToUser);
 }
+
+export async function setStripeCustomerId(
+  userId: string,
+  customerId: string
+): Promise<void> {
+  await db.run('UPDATE users SET stripe_customer_id = $1 WHERE id = $2', [
+    customerId,
+    userId,
+  ]);
+}
+
+export async function setStripeAccountId(
+  userId: string,
+  accountId: string
+): Promise<void> {
+  await db.run('UPDATE users SET stripe_account_id = $1 WHERE id = $2', [
+    accountId,
+    userId,
+  ]);
+}
+
+/** Webhook-driven from `account.updated`. */
+export async function setStripeSellerEligible(
+  accountId: string,
+  eligible: boolean
+): Promise<void> {
+  await db.run(
+    'UPDATE users SET stripe_seller_eligible = $1 WHERE stripe_account_id = $2',
+    [eligible ? 1 : 0, accountId]
+  );
+}
+
+export async function getUserByStripeAccountId(
+  accountId: string
+): Promise<User | undefined> {
+  const row = await db.get('SELECT * FROM users WHERE stripe_account_id = $1', [
+    accountId,
+  ]);
+  return row ? rowToUser(row as Record<string, unknown>) : undefined;
+}
+
+export async function getUserByStripeCustomerId(
+  customerId: string
+): Promise<User | undefined> {
+  const row = await db.get(
+    'SELECT * FROM users WHERE stripe_customer_id = $1',
+    [customerId]
+  );
+  return row ? rowToUser(row as Record<string, unknown>) : undefined;
+}

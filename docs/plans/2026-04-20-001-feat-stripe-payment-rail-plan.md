@@ -272,7 +272,7 @@ A BID order pre-funds escrow before any seller is matched, so for BID creation w
 
 ---
 
-- [ ] **Unit 4: Stripe driver — buyer-side (PaymentIntents)**
+- [x] **Unit 4: Stripe driver — buyer-side (PaymentIntents)**
 
 **Goal:** Implement the buyer-funding half of the `PaymentDriver`: create PaymentIntents for BID deposits and ASK fills, and reconcile success via webhooks.
 
