@@ -309,7 +309,7 @@ A BID order pre-funds escrow before any seller is matched, so for BID creation w
 
 ---
 
-- [ ] **Unit 5: Stripe webhook endpoint and event handlers**
+- [x] **Unit 5: Stripe webhook endpoint and event handlers**
 
 **Goal:** Single signed webhook endpoint that mutates `payments` and `orders` based on Stripe events. This is the source of truth for all Stripe-rail state changes.
 
