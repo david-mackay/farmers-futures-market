@@ -244,7 +244,7 @@ A BID order pre-funds escrow before any seller is matched, so for BID creation w
 
 ---
 
-- [ ] **Unit 3: Stripe SDK client, env config, and dependency**
+- [x] **Unit 3: Stripe SDK client, env config, and dependency**
 
 **Goal:** Add the Stripe Node SDK, secure config plumbing, and a single `getStripeClient()` accessor. No business logic yet.
 
