@@ -205,7 +205,7 @@ A BID order pre-funds escrow before any seller is matched, so for BID creation w
 
 ---
 
-- [ ] **Unit 2: PaymentDriver interface + crypto driver wrapper**
+- [x] **Unit 2: PaymentDriver interface + crypto driver wrapper**
 
 **Goal:** Extract a rail-agnostic interface so `order-service.ts` can be refactored once and serve both rails. The crypto driver is a thin wrapper around existing `solana/usdc.ts` calls.
 

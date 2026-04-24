@@ -10,9 +10,8 @@ import {
 } from "../shared/types";
 import { getUserById } from "./user-service";
 import { JMD_PER_USD } from "../shared/constants";
-import { sendUsdcFromEscrow, buildUsdcTransferForBuyer } from "../solana/usdc";
 import { getEscrowKeypair, getUsdcMint } from "../solana/config";
-import { verifyUsdcTransfer } from "../solana/usdc";
+import { getDriver } from "../payments";
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -192,9 +191,10 @@ async function releaseFundsToSeller(
   if (!order || order.funds_released_at || order.refunded_at) return;
   const seller = await getUserById(getSellerId(order));
   if (!seller?.address) return;
-  await sendUsdcFromEscrow({
-    recipientWallet: seller.address,
-    amountSmallestUnit,
+  await getDriver(order.payment_rail).releaseToSeller({
+    orderId,
+    sellerWallet: seller.address,
+    amountUnits: amountSmallestUnit,
   });
   const now = new Date().toISOString();
   await db.run("UPDATE orders SET funds_released_at = $1 WHERE id = $2", [
@@ -439,13 +439,18 @@ export async function prepareBidOrder(
   try {
     const orderId = uuid();
     const escrow = getEscrowKeypair();
-    const serializedTransaction = await buildUsdcTransferForBuyer({
-      buyerWallet: creatorWallet,
-      amountSmallestUnit: amountUsdc,
+    // Crypto rail explicitly: this endpoint only ever serves crypto-rail BIDs.
+    // The Stripe rail uses a separate prepare/confirm pair (Unit 4) that
+    // returns a PaymentIntent client_secret instead of a serialized tx.
+    const prepared = await getDriver(PaymentRail.CRYPTO).prepareEscrowFunding({
+      orderId,
+      payerWallet: creatorWallet,
+      payerUserId: creatorId,
+      amountUnits: amountUsdc,
     });
     return {
       orderId,
-      serializedTransaction,
+      serializedTransaction: prepared.clientPayload,
       amountUsdc,
       escrowAddress: escrow.publicKey.toBase58(),
       usdcMint: getUsdcMint(),
@@ -480,10 +485,10 @@ export async function confirmBidOrder(
   );
   if (amountUsdc <= 0) return { error: "Invalid order amount" };
 
-  const verification = await verifyUsdcTransfer({
-    txSignature: data.txSignature,
-    expectedFromWallet: user.address,
-    expectedAmountUsdc: amountUsdc,
+  const verification = await getDriver(PaymentRail.CRYPTO).verifyEscrowFunding({
+    proof: data.txSignature,
+    payerWallet: user.address,
+    amountUnits: amountUsdc,
   });
   if (!verification.verified) {
     return {
@@ -571,15 +576,17 @@ export async function initiateFillForPayment(
 
   try {
     const escrow = getEscrowKeypair();
-    const serializedTransaction = await buildUsdcTransferForBuyer({
-      buyerWallet,
-      amountSmallestUnit: amountUsdc,
+    const prepared = await getDriver(order.payment_rail).prepareEscrowFunding({
+      orderId,
+      payerWallet: buyerWallet,
+      payerUserId: userId,
+      amountUnits: amountUsdc,
     });
     return {
       escrowAddress: escrow.publicKey.toBase58(),
       amountUsdc,
       usdcMint: getUsdcMint(),
-      serializedTransaction,
+      serializedTransaction: prepared.clientPayload,
     };
   } catch (e) {
     await db.run(
@@ -778,10 +785,10 @@ export async function confirmFillWithPayment(
     (order.price / JMD_PER_USD) * order.quantity * 1e6,
   );
 
-  const verification = await verifyUsdcTransfer({
-    txSignature,
-    expectedFromWallet: buyer.address,
-    expectedAmountUsdc: amountUsdc,
+  const verification = await getDriver(order.payment_rail).verifyEscrowFunding({
+    proof: txSignature,
+    payerWallet: buyer.address,
+    amountUnits: amountUsdc,
   });
   if (!verification.verified) {
     await db.run(
@@ -903,9 +910,10 @@ export async function cancelOrder(
       return { error: "Invalid order amount" };
     }
     try {
-      await sendUsdcFromEscrow({
-        recipientWallet: creator.address,
-        amountSmallestUnit: amount,
+      await getDriver(order.payment_rail).refundToBuyer({
+        orderId,
+        buyerWallet: creator.address,
+        amountUnits: amount,
       });
     } catch (e) {
       console.error("cancelOrder: refund failed", e);
@@ -985,10 +993,10 @@ export async function fundEscrow(
     return { error: "Transaction signature is required to fund escrow" };
   }
 
-  const verification = await verifyUsdcTransfer({
-    txSignature,
-    expectedFromWallet: buyer.address,
-    expectedAmountUsdc: amountUsdc,
+  const verification = await getDriver(order.payment_rail).verifyEscrowFunding({
+    proof: txSignature,
+    payerWallet: buyer.address,
+    amountUnits: amountUsdc,
   });
   if (!verification.verified)
     return { error: "Transaction verification failed" };
@@ -1102,9 +1110,10 @@ export async function resolveDispute(
     }
     const buyer = await getUserById(getBuyerId(order));
     if (!buyer?.address) return { error: "Buyer wallet address not found" };
-    await sendUsdcFromEscrow({
-      recipientWallet: buyer.address,
-      amountSmallestUnit: amount,
+    await getDriver(order.payment_rail).refundToBuyer({
+      orderId,
+      buyerWallet: buyer.address,
+      amountUnits: amount,
     });
     const now = new Date().toISOString();
     await db.run("UPDATE orders SET refunded_at = $1 WHERE id = $2", [
