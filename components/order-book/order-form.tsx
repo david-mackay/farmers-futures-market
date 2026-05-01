@@ -16,11 +16,19 @@ import { api } from "@/lib/api-client";
 import {
   formatPrice,
   formatDeliveryDate,
+  formatDeliveryDateLong,
   getNextContractDays,
   getPricePerKgLabel,
   orderTotalUsd,
 } from "@/lib/format";
 import { JMD_PER_USD } from "@/shared/constants";
+
+export interface OrderFormLiveSummary {
+  verb: "buy" | "sell";
+  amountKg: number;
+  cropLabel: string;
+  dateFormatted: string;
+}
 
 interface OrderFormProps {
   onSuccess?: () => void;
@@ -35,6 +43,10 @@ interface OrderFormProps {
   fixedCrop?: boolean;
   /** Spot price (JMD per kg) to show in the modal: mid of best bid/ask or fallback from crop data. */
   spotPriceJmdPerKg?: number | null;
+  /** Hides the buy/sell toggle and fixes the order side (e.g. floating action buttons). */
+  forcedOrderType?: OrderType;
+  /** Fires when displayed order summary fields change (for live tooltips). */
+  onValuesChange?: (summary: OrderFormLiveSummary) => void;
 }
 
 const cropOptions = Object.entries(CROP_LABELS).map(([value, label]) => ({
@@ -53,6 +65,8 @@ export function OrderForm({
   autoFocusFirstField,
   fixedCrop,
   spotPriceJmdPerKg,
+  forcedOrderType,
+  onValuesChange,
 }: OrderFormProps) {
   const { currency } = useCurrency();
   const { user } = useUser();
@@ -77,7 +91,7 @@ export function OrderForm({
 
   const [cropType, setCropType] = useState(defaultCrop || "");
   const [orderType, setOrderType] = useState<string>(
-    defaultType || OrderType.BID,
+    forcedOrderType ?? defaultType ?? OrderType.BID,
   );
   const [pricePerKg, setPricePerKg] = useState(
     defaultPricePerKg != null ? toDisplayPriceInput(defaultPricePerKg) : "",
@@ -95,10 +109,40 @@ export function OrderForm({
   const previousCurrencyRef = useRef(currency);
 
   useEffect(() => {
+    if (forcedOrderType) {
+      setOrderType(forcedOrderType);
+    }
+  }, [forcedOrderType]);
+
+  useEffect(() => {
     if (fixedCrop && defaultCrop) {
       setCropType(defaultCrop);
     }
   }, [fixedCrop, defaultCrop]);
+
+  useEffect(() => {
+    if (!onValuesChange) return;
+    const verb =
+      (forcedOrderType ?? (orderType as OrderType)) === OrderType.BID
+        ? "buy"
+        : "sell";
+    const amountKg = parseInt(quantityKg, 10) || 0;
+    const cropLabel =
+      cropType && Object.keys(CROP_LABELS).includes(cropType as string)
+        ? CROP_LABELS[cropType as CropType]
+        : "…";
+    const dateFormatted = deliveryDate
+      ? formatDeliveryDateLong(deliveryDate)
+      : "…";
+    onValuesChange({ verb, amountKg, cropLabel, dateFormatted });
+  }, [
+    onValuesChange,
+    forcedOrderType,
+    orderType,
+    quantityKg,
+    cropType,
+    deliveryDate,
+  ]);
 
   useEffect(() => {
     if (relistSourceOrderId && defaultQuantityKg != null) {
@@ -147,13 +191,14 @@ export function OrderForm({
   const displayPrice = parseFloat(pricePerKg) || 0;
   const priceJmdPerKg = displayPrice > 0 ? toStoredPriceJmd(displayPrice) : 0;
   const totalValue = kg > 0 && priceJmdPerKg > 0 ? kg * priceJmdPerKg : 0;
+  const resolvedOrderType = forcedOrderType ?? (orderType as OrderType);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     clearBidError();
 
-    if (orderType === OrderType.BID) {
+    if (resolvedOrderType === OrderType.BID) {
       const ok = await createBidOrder({
         crop_type: cropType,
         price: toStoredPriceJmd(parseFloat(pricePerKg)),
@@ -177,7 +222,7 @@ export function OrderForm({
     try {
       await api.post("/api/orders", {
         crop_type: cropType,
-        type: orderType,
+        type: resolvedOrderType,
         price: toStoredPriceJmd(parseFloat(pricePerKg)),
         quantity: parseInt(quantityKg, 10),
         delivery_date: deliveryDate,
@@ -205,8 +250,8 @@ export function OrderForm({
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
-      {/* Order type toggle — hidden when relisting; side is fixed */}
-      {!isRelist ? (
+      {/* Order type toggle — hidden when relisting or side is forced (FAB flow); side is fixed */}
+      {!isRelist && !forcedOrderType ? (
         <div className="flex rounded-lg border border-border overflow-hidden">
           <button
             type="button"
@@ -242,12 +287,12 @@ export function OrderForm({
             )}
           </button>
         </div>
-      ) : (
+      ) : isRelist ? (
         <p className="text-sm text-muted">
           Relisting your {orderType === OrderType.ASK ? "sell" : "buy"}{" "}
           position. Side cannot be changed.
         </p>
-      )}
+      ) : null}
 
       {(fixedCrop || isRelist) && defaultCrop ? (
         <div>
@@ -324,7 +369,7 @@ export function OrderForm({
         </div>
       )}
 
-      {orderType === OrderType.BID && totalValue > 0 && (
+      {resolvedOrderType === OrderType.BID && totalValue > 0 && (
         <div className="rounded-xl border border-border bg-primary/5 dark:bg-primary/10 p-4">
           <p className="text-sm font-medium text-foreground">
             Deposit before confirming
@@ -339,7 +384,7 @@ export function OrderForm({
         </div>
       )}
 
-      {orderType === OrderType.ASK && totalValue > 0 && (
+      {resolvedOrderType === OrderType.ASK && totalValue > 0 && (
         <p className="text-xs text-muted">
           Sell orders do not require a deposit. You will receive USDC when the
           buyer pays after filling your order.
@@ -381,7 +426,7 @@ export function OrderForm({
 
       {(error || bidError) && (
         <div className="bg-accent-red/10 border border-accent-red/20 rounded-lg px-3 py-2 text-sm text-accent-red">
-          {orderType === OrderType.BID ? bidError : error}
+          {resolvedOrderType === OrderType.BID ? bidError : error}
         </div>
       )}
 
@@ -395,13 +440,13 @@ export function OrderForm({
       <Button
         type="submit"
         disabled={
-          orderType === OrderType.BID ? bidLoading || !canCreateBid : loading
+          resolvedOrderType === OrderType.BID ? bidLoading || !canCreateBid : loading
         }
         className="w-full min-h-[44px]"
         size="lg"
-        aria-busy={orderType === OrderType.BID ? bidLoading : loading}
+        aria-busy={resolvedOrderType === OrderType.BID ? bidLoading : loading}
       >
-        {orderType === OrderType.BID ? (
+        {resolvedOrderType === OrderType.BID ? (
           bidLoading ? (
             <span className="inline-flex items-center justify-center gap-2">
               <Spinner size="sm" variant="inverse" />

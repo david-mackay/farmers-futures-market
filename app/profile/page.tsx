@@ -17,6 +17,7 @@ import { Pencil, X } from 'lucide-react';
 import { AppKitButton } from '@reown/appkit/react';
 import { appkitProjectId } from '@/config/appkit-config';
 import { VerificationModal } from '@/components/verification-modal';
+import { Modal } from '@/components/ui/modal';
 import { Spinner } from '@/components/ui/spinner';
 import { SkeletonRow } from '@/components/ui/skeleton';
 import { useToast } from '@/components/ui/toast';
@@ -45,6 +46,7 @@ export default function ProfilePage() {
   const [cropList, setCropList] = useState<CropType[]>([]);
   const [addCropValue, setAddCropValue] = useState('');
   const [showVerifyModal, setShowVerifyModal] = useState(false);
+  const [showWithdrawModal, setShowWithdrawModal] = useState(false);
   const [tokenBalance, setTokenBalance] = useState<{
     uiAmountString: string;
     mint: string;
@@ -157,6 +159,20 @@ export default function ProfilePage() {
         onSubmit={submitVerification}
       />
 
+      <Modal open={showWithdrawModal} onClose={() => setShowWithdrawModal(false)} title="Withdraw funds">
+        <p className="text-sm text-muted mb-4">
+          Funds will be transferred to your bank account. This feature is in development.
+        </p>
+        <div className="flex gap-2 justify-end">
+          <Button variant="ghost" onClick={() => setShowWithdrawModal(false)} className="min-h-[2.75rem]">
+            Cancel
+          </Button>
+          <Button onClick={() => setShowWithdrawModal(false)} className="min-h-[2.75rem]">
+            Confirm
+          </Button>
+        </div>
+      </Modal>
+
       {/* Identity */}
       <section className="border-b border-border bg-card">
         <div className="px-4 sm:px-6 py-4">
@@ -207,25 +223,39 @@ export default function ProfilePage() {
 
           {/* USDC balance (app mint via Helius) — money-style */}
           <div className="mt-3 rounded-xl border border-border bg-gradient-to-br from-emerald-500/8 to-emerald-600/4 dark:from-emerald-500/12 dark:to-emerald-600/8 p-4">
-            <p className="text-xs font-medium uppercase tracking-wider text-muted">
-              {process.env.NEXT_PUBLIC_SOLANA_NETWORK !== 'mainnet' ? 'USDC (devnet)' : 'USDC balance'}
-            </p>
-            {tokenBalanceLoading ? (
-              <span className="inline-flex items-center gap-2 text-muted text-sm mt-1 tabular-nums">
-                <Spinner size="sm" variant="muted" />
-                Loading…
-              </span>
-            ) : tokenBalance ? (
-              <p className="mt-1 text-2xl font-semibold tabular-nums text-foreground">
-                <span className="text-muted font-normal text-lg">$</span>
-                {(Number(tokenBalance.uiAmountString) || 0).toLocaleString('en-US', {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
-              </p>
-            ) : (
-              <p className="text-muted text-sm mt-1 tabular-nums">—</p>
-            )}
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                  Current balance
+                  {process.env.NEXT_PUBLIC_SOLANA_NETWORK !== 'mainnet' ? ' (USDC devnet)' : ''}
+                </p>
+                {tokenBalanceLoading ? (
+                  <span className="inline-flex items-center gap-2 text-muted text-sm mt-1 tabular-nums">
+                    <Spinner size="sm" variant="muted" />
+                    Loading…
+                  </span>
+                ) : tokenBalance ? (
+                  <p className="mt-1 text-2xl font-semibold tabular-nums text-foreground">
+                    <span className="text-muted font-normal text-lg">$</span>
+                    {(Number(tokenBalance.uiAmountString) || 0).toLocaleString('en-US', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </p>
+                ) : (
+                  <p className="text-muted text-sm mt-1 tabular-nums">—</p>
+                )}
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0 min-h-[2.5rem] touch-manipulation"
+                onClick={() => setShowWithdrawModal(true)}
+              >
+                Withdraw
+              </Button>
+            </div>
           </div>
 
           {/* Wallet: network & Solana balance — Reown modal */}

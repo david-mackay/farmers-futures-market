@@ -3,6 +3,7 @@ import { AuthRequest, requireAuth } from "../middleware/auth";
 import { validate } from "../middleware/validate";
 import { createOrderSchema } from "../shared/validation";
 import * as orderService from "../services/order-service";
+import { PaymentRail } from "../shared/types";
 import { Server as SocketServer } from "socket.io";
 
 export function createOrdersRouter(io: SocketServer) {
@@ -58,6 +59,7 @@ export function createOrdersRouter(io: SocketServer) {
       quantity?: number;
       delivery_date?: string;
       relist_source_order_id?: string;
+      payment_rail?: PaymentRail;
     };
     const result = await orderService.prepareBidOrder(
       req.userId!,
@@ -67,6 +69,7 @@ export function createOrdersRouter(io: SocketServer) {
         quantity: body.quantity!,
         delivery_date: body.delivery_date!,
         relist_source_order_id: body.relist_source_order_id,
+        payment_rail: body.payment_rail,
       },
       creatorWallet,
     );
@@ -76,10 +79,16 @@ export function createOrdersRouter(io: SocketServer) {
     }
     res.json({
       orderId: result.orderId,
+      payment_rail: result.payment_rail,
+      // Crypto rail fields (undefined on stripe rail)
       serializedTransaction: result.serializedTransaction,
       amountUsdc: result.amountUsdc,
       escrowAddress: result.escrowAddress,
       usdcMint: result.usdcMint,
+      // Stripe rail fields (undefined on crypto rail)
+      clientSecret: result.clientSecret,
+      paymentIntentId: result.paymentIntentId,
+      amountCents: result.amountCents,
     });
   });
 
@@ -87,19 +96,25 @@ export function createOrdersRouter(io: SocketServer) {
     const body = req.body as {
       orderId?: string;
       txSignature?: string;
+      proof?: string;
+      payment_rail?: PaymentRail;
       crop_type?: string;
       price?: number;
       quantity?: number;
       delivery_date?: string;
       relist_source_order_id?: string;
     };
-    if (!body.orderId || !body.txSignature) {
-      res.status(400).json({ error: "orderId and txSignature are required" });
+    const proof = body.proof ?? body.txSignature;
+    if (!body.orderId || !proof) {
+      res
+        .status(400)
+        .json({ error: "orderId and proof (or txSignature) are required" });
       return;
     }
     const result = await orderService.confirmBidOrder(req.userId!, {
       orderId: body.orderId,
-      txSignature: body.txSignature,
+      proof,
+      payment_rail: body.payment_rail,
       crop_type: body.crop_type!,
       price: body.price!,
       quantity: body.quantity!,
@@ -108,6 +123,13 @@ export function createOrdersRouter(io: SocketServer) {
     });
     if (result.error) {
       res.status(400).json({ error: result.error });
+      return;
+    }
+    if (result.pending) {
+      // Stripe rail: payment is processing (e.g. 3DS in flight, or webhook
+      // hasn't landed yet). Client should poll this endpoint or wait for
+      // the order:created socket event triggered by the webhook handler.
+      res.status(202).json({ pending: true });
       return;
     }
     io.emit("order:created", result.order);
@@ -145,25 +167,36 @@ export function createOrdersRouter(io: SocketServer) {
         return;
       }
       res.json({
+        payment_rail: result.payment_rail,
+        // Crypto rail
         escrowAddress: result.escrowAddress,
         amountUsdc: result.amountUsdc,
         usdcMint: result.usdcMint,
         serializedTransaction: result.serializedTransaction,
+        // Stripe rail
+        clientSecret: result.clientSecret,
+        paymentIntentId: result.paymentIntentId,
+        amountCents: result.amountCents,
       });
     },
   );
 
   router.post("/:id/confirm-fill", requireAuth, (req: AuthRequest, res) => {
-    const txSignature = req.body?.txSignature as string | undefined;
-    if (!txSignature || typeof txSignature !== "string") {
-      res.status(400).json({ error: "txSignature is required" });
+    const body = req.body as { txSignature?: string; proof?: string };
+    const proof = body.proof ?? body.txSignature;
+    if (!proof || typeof proof !== "string") {
+      res.status(400).json({ error: "proof (or txSignature) is required" });
       return;
     }
     orderService
-      .confirmFillWithPayment(req.userId!, req.params.id as string, txSignature)
+      .confirmFillWithPayment(req.userId!, req.params.id as string, proof)
       .then((result) => {
         if (result.error) {
           res.status(400).json({ error: result.error });
+          return;
+        }
+        if (result.pending) {
+          res.status(202).json({ pending: true });
           return;
         }
         io.emit("order:filled", result.order);

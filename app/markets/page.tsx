@@ -1,391 +1,246 @@
 'use client';
 
-import { useState, useMemo, useEffect, useRef } from 'react';
-import { useSearchParams, useRouter } from 'next/navigation';
-import { Search } from 'lucide-react';
-import { CropType, OrderType } from '@/shared/types';
-import { CROP_LABELS, CROP_WHOLESALE_JMD_PER_KG } from '@/shared/constants';
+import { useMemo, useState, useCallback } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { CropType, OrderType, type Order } from '@/shared/types';
+import { CROP_LABELS } from '@/shared/constants';
 import { useOrders } from '@/hooks/use-orders';
-import { useWatchedCrops } from '@/hooks/use-watched-crops';
-import { OrderBookView } from '@/components/order-book/order-book-view';
-import { OrderForm } from '@/components/order-book/order-form';
-import { Button } from '@/components/ui/button';
+import { OrderForm, type OrderFormLiveSummary } from '@/components/order-book/order-form';
 import { Modal } from '@/components/ui/modal';
 import { Spinner } from '@/components/ui/spinner';
 import { useToast } from '@/components/ui/toast';
-import { CropNameLink } from '@/components/crop-name-link';
-import { formatDeliveryDate, getDefaultDeliveryDate, isContractDay } from '@/lib/format';
-import Link from 'next/link';
+import { formatPrice, formatDeliveryDate, formatKg } from '@/lib/format';
 
-const ALL_CROPS = Object.values(CropType) as CropType[];
+type MarketTab = 'want_buy' | 'want_sell';
 
-function searchCrops(query: string): CropType[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return ALL_CROPS;
-  return ALL_CROPS.filter((c) => CROP_LABELS[c].toLowerCase().includes(q));
+/** Sell orders (asks) — people offering crops. Buy tab lists these. */
+/** Buy orders (bids) — people wanting to buy. Sell tab lists these. */
+
+function groupOrdersByCrop(orders: Order[]): [CropType, Order[]][] {
+  const map = new Map<CropType, Order[]>();
+  for (const o of orders) {
+    const c = o.crop_type as CropType;
+    if (!map.has(c)) map.set(c, []);
+    map.get(c)!.push(o);
+  }
+  for (const arr of map.values()) {
+    arr.sort((a, b) => a.delivery_date.localeCompare(b.delivery_date));
+  }
+  return Array.from(map.entries()).sort((a, b) =>
+    CROP_LABELS[a[0]].localeCompare(CROP_LABELS[b[0]]),
+  );
 }
 
+const emptySummary = (verb: 'buy' | 'sell'): OrderFormLiveSummary => ({
+  verb,
+  amountKg: 0,
+  cropLabel: '…',
+  dateFormatted: '…',
+});
+
 export default function MarketsPage() {
-  const router = useRouter();
   const searchParams = useSearchParams();
-  const dateStripRef = useRef<HTMLDivElement>(null);
-  const selectedDateRef = useRef<HTMLButtonElement>(null);
-  const [query, setQuery] = useState('');
-  const [searchFocused, setSearchFocused] = useState(false);
-  const initialCrop = searchParams.get('crop') || '';
-  const initialDate = searchParams.get('date') || '';
-  const [deliveryDate, setDeliveryDate] = useState(initialDate);
-  const [selectedCrop, setSelectedCrop] = useState(initialCrop);
-  const [showForm, setShowForm] = useState(false);
-  const [newOrderAutoFocus, setNewOrderAutoFocus] = useState(false);
-  const searchContainerRef = useRef<HTMLDivElement>(null);
+  const cropFilter = searchParams.get('crop') || '';
 
-  const newOrderParam = searchParams.get('newOrder') === '1';
+  const [marketTab, setMarketTab] = useState<MarketTab>('want_buy');
+  const [showBuyModal, setShowBuyModal] = useState(false);
+  const [showSellModal, setShowSellModal] = useState(false);
+  const [buySummary, setBuySummary] = useState<OrderFormLiveSummary>(() => emptySummary('buy'));
+  const [sellSummary, setSellSummary] = useState<OrderFormLiveSummary>(() => emptySummary('sell'));
 
-  useEffect(() => {
-    const crop = searchParams.get('crop') || '';
-    const date = searchParams.get('date') || '';
-    setSelectedCrop(crop);
-    setDeliveryDate(date);
-  }, [searchParams]);
+  const { orders: sellSideOrders, loading: loadingAsks, refetch: refetchAsks } = useOrders({
+    status: 'OPEN',
+    type: OrderType.ASK,
+  });
+  const { orders: buySideOrders, loading: loadingBids, refetch: refetchBids } = useOrders({
+    status: 'OPEN',
+    type: OrderType.BID,
+  });
 
-  const filteredCrops = useMemo(() => searchCrops(query), [query]);
+  const refetchAll = useCallback(() => {
+    void refetchAsks();
+    void refetchBids();
+  }, [refetchAsks, refetchBids]);
 
-  const filtersForDefault = useMemo(
-    () => (selectedCrop ? { crop_type: selectedCrop, status: 'OPEN' as const } : {}),
-    [selectedCrop]
-  );
-  const { orders: ordersForDefault } = useOrders(filtersForDefault);
+  const { orders, loading } =
+    marketTab === 'want_buy'
+      ? { orders: sellSideOrders, loading: loadingAsks }
+      : { orders: buySideOrders, loading: loadingBids };
 
-  const defaultDeliveryDateVal = useMemo(() => getDefaultDeliveryDate(ordersForDefault), [ordersForDefault]);
+  const grouped = useMemo(() => {
+    const filtered = cropFilter
+      ? orders.filter((o) => o.crop_type === cropFilter)
+      : orders;
+    return groupOrdersByCrop(filtered);
+  }, [orders, cropFilter]);
 
-  const ordersMatchCrop = useMemo(
-    () => ordersForDefault.length > 0 && ordersForDefault[0].crop_type === selectedCrop,
-    [ordersForDefault, selectedCrop]
-  );
-
-  const datesWithOrders = useMemo(() => {
-    if (!ordersMatchCrop) return [];
-    const dates = [...new Set(ordersForDefault.map((o) => o.delivery_date).filter(isContractDay))]
-      .filter((d) => d >= new Date().toISOString().slice(0, 10))
-      .sort();
-    return dates;
-  }, [ordersForDefault, ordersMatchCrop]);
-
-  useEffect(() => {
-    if (selectedCrop && !deliveryDate && defaultDeliveryDateVal && ordersMatchCrop) {
-      setDeliveryDate(defaultDeliveryDateVal);
-    }
-  }, [selectedCrop, deliveryDate, defaultDeliveryDateVal, ordersMatchCrop]);
-
-  useEffect(() => {
-    if (deliveryDate && selectedDateRef.current && dateStripRef.current) {
-      selectedDateRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
-    }
-  }, [deliveryDate]);
-
-  const filters = useMemo(() => {
-    if (deliveryDate && selectedCrop) {
-      return { crop_type: selectedCrop, status: 'OPEN' as const, delivery_date: deliveryDate };
-    }
-    return {
-      crop_type: selectedCrop || undefined,
-      status: 'OPEN' as const,
-    };
-  }, [selectedCrop, deliveryDate]);
-
-  const { orders, loading, refetch } = useOrders(filters);
-  const { isWatched } = useWatchedCrops();
   const { showToast } = useToast();
 
-  const spotPriceJmdPerKg = useMemo(() => {
-    if (!selectedCrop) return null;
-    const bids = orders.filter((o) => o.type === OrderType.BID).map((o) => o.price);
-    const asks = orders.filter((o) => o.type === OrderType.ASK).map((o) => o.price);
-    const bestBid = bids.length > 0 ? Math.max(...bids) : null;
-    const bestAsk = asks.length > 0 ? Math.min(...asks) : null;
-    if (bestBid != null && bestAsk != null) {
-      return (bestBid + bestAsk) / 2;
-    }
-    const fallback = CROP_WHOLESALE_JMD_PER_KG[selectedCrop as CropType];
-    return fallback ?? null;
-  }, [selectedCrop, orders]);
-
-  const showOrderBook = Boolean(selectedCrop && deliveryDate);
-  const showSearchDropdown = searchFocused || query.length > 0;
-  const relistEnabled = searchParams.get('relist') === '1';
-  const relistSourceOrderId = searchParams.get('relist_source_order_id') || undefined;
-  const relistTypeParam = searchParams.get('relist_type');
-  const relistType =
-    relistTypeParam === OrderType.ASK || relistTypeParam === OrderType.BID
-      ? relistTypeParam
-      : undefined;
-  const relistQtyRaw = searchParams.get('relist_qty');
-  const relistPriceRaw = searchParams.get('relist_price');
-  const relistQty = relistQtyRaw ? Number.parseInt(relistQtyRaw, 10) : undefined;
-  const relistPrice = relistPriceRaw ? Number.parseFloat(relistPriceRaw) : undefined;
-
-  const handleSelectCrop = (crop: CropType) => {
-    setQuery('');
-    setSearchFocused(false);
-    router.replace(`/markets?crop=${crop}`);
+  const openBuyModal = () => {
+    setBuySummary(emptySummary('buy'));
+    setShowBuyModal(true);
   };
 
-  useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
-      if (searchContainerRef.current && !searchContainerRef.current.contains(event.target as Node)) {
-        setSearchFocused(false);
-      }
-    }
-    if (showSearchDropdown) {
-      document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
-    }
-  }, [showSearchDropdown]);
-
-  useEffect(() => {
-    if (!relistEnabled || !selectedCrop || !deliveryDate) return;
-    setShowForm(true);
-  }, [relistEnabled, selectedCrop, deliveryDate]);
-
-  const hasHandledNewOrder = useRef(false);
-  useEffect(() => {
-    if (newOrderParam && !hasHandledNewOrder.current) {
-      hasHandledNewOrder.current = true;
-      setNewOrderAutoFocus(true);
-      setShowForm(true);
-      const params = new URLSearchParams(searchParams.toString());
-      params.delete('newOrder');
-      const replacement = params.toString() ? `/markets?${params.toString()}` : '/markets';
-      router.replace(replacement);
-    }
-  }, [newOrderParam, searchParams, router]);
-
-  const openNewOrderModal = () => {
-    setNewOrderAutoFocus(true);
-    setShowForm(true);
+  const openSellModal = () => {
+    setSellSummary(emptySummary('sell'));
+    setShowSellModal(true);
   };
 
-  const closeNewOrderModal = () => {
-    setShowForm(false);
-    setNewOrderAutoFocus(false);
-    hasHandledNewOrder.current = false;
-  };
+  const summarySentence = (s: OrderFormLiveSummary) =>
+    `You are trying to ${s.verb} ${s.amountKg > 0 ? s.amountKg : '…'} kg of ${s.cropLabel} on the date ${s.dateFormatted}`;
 
   return (
-    <div className="flex flex-col min-h-0">
-      <div className="border-b border-border bg-background">
-        <div className="px-4 sm:px-6 py-3">
-          <div className="relative" ref={searchContainerRef}>
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted pointer-events-none z-10" aria-hidden />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onFocus={() => setSearchFocused(true)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') setSearchFocused(false);
-              }}
-              placeholder="Search crops… e.g. potato, wheat"
-              className="w-full pl-10 pr-4 py-3 bg-muted-bg border-0 rounded-lg text-foreground placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-primary"
-              aria-label="Search crops"
-              aria-expanded={showSearchDropdown}
-              aria-haspopup="listbox"
-              aria-controls="crop-search-listbox"
-              id="crop-search-input"
-            />
-            {showSearchDropdown && (
-              <ul
-                id="crop-search-listbox"
-                role="listbox"
-                aria-labelledby="crop-search-input"
-                className="absolute left-0 right-0 top-full mt-1 max-h-[min(60vh,20rem)] overflow-y-auto rounded-lg border border-border bg-card shadow-lg z-50 divide-y divide-border"
-              >
-                {filteredCrops.length === 0 ? (
-                  <li className="px-4 py-3 text-muted text-sm" role="option">
-                    No crops match.
-                  </li>
-                ) : (
-                  filteredCrops.map((crop) => (
-                    <li key={crop} role="option" aria-selected={selectedCrop === crop}>
-                      <button
-                        type="button"
-                        onClick={() => handleSelectCrop(crop)}
-                        className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left text-sm font-medium text-foreground hover:bg-muted-bg focus:bg-muted-bg focus:outline-none cursor-pointer touch-manipulation"
-                      >
-                        <span>{CROP_LABELS[crop]}</span>
-                        {selectedCrop === crop && (
-                          <span className="text-primary text-xs">Current</span>
-                        )}
-                      </button>
-                    </li>
-                  ))
-                )}
-              </ul>
-            )}
-          </div>
+    <div className="flex flex-col min-h-0 pb-28 md:pb-24">
+      <div className="border-b border-border bg-background shrink-0">
+        <div className="px-4 sm:px-6 pt-4 pb-2">
+          <h1 className="text-xl sm:text-2xl font-bold text-foreground">Markets</h1>
+          <p className="text-muted text-xs sm:text-sm mt-0.5">
+            Open orders grouped by crop · earliest delivery first
+          </p>
         </div>
+        <div className="flex border-t border-border">
+          <button
+            type="button"
+            onClick={() => setMarketTab('want_buy')}
+            className={`flex-1 px-3 py-3 text-sm font-semibold transition-colors text-center leading-tight ${
+              marketTab === 'want_buy'
+                ? 'text-primary border-b-2 border-primary -mb-px bg-primary/5'
+                : 'text-muted border-b-2 border-transparent hover:text-foreground'
+            }`}
+          >
+            I want to buy
+          </button>
+          <button
+            type="button"
+            onClick={() => setMarketTab('want_sell')}
+            className={`flex-1 px-3 py-3 text-sm font-semibold transition-colors text-center leading-tight ${
+              marketTab === 'want_sell'
+                ? 'text-primary border-b-2 border-primary -mb-px bg-primary/5'
+                : 'text-muted border-b-2 border-transparent hover:text-foreground'
+            }`}
+          >
+            I want to sell
+          </button>
+        </div>
+        <p className="px-4 sm:px-6 py-2 text-xs text-muted border-t border-border bg-muted-bg/20">
+          {marketTab === 'want_buy'
+            ? 'Showing sell orders — sellers offering crops you can buy into.'
+            : 'Showing buy orders — buyers looking for crops you can supply.'}
+        </p>
       </div>
 
-      {!selectedCrop ? (
-        <div className="flex-1 overflow-auto">
-          {loading && filteredCrops.length > 0 ? (
-            <div className="flex flex-col items-center gap-3 py-12">
-              <Spinner size="lg" variant="primary" />
-              <p className="text-muted text-sm">Loading…</p>
-            </div>
-          ) : (
-            <ul className="divide-y divide-border">
-              {filteredCrops.length === 0 ? (
-                <li className="py-8 text-center text-muted text-sm">No crops match.</li>
-              ) : (
-                filteredCrops.map((crop) => (
-                  <li key={crop}>
-                    <div className="flex items-center justify-between gap-3 px-4 sm:px-6 py-4 min-h-[3.25rem]">
-                      <CropNameLink
-                        cropName={CROP_LABELS[crop]}
-                        className="font-medium text-foreground hover:text-primary hover:underline"
-                      >
-                        {CROP_LABELS[crop]}
-                      </CropNameLink>
-                      <Link
-                        href={`/markets?crop=${crop}&newOrder=1`}
-                        className="inline-flex items-center justify-center rounded-md border-2 border-primary text-primary bg-transparent hover:bg-primary/10 font-medium text-xs min-h-[36px] px-3.5 py-1.5 transition-colors touch-manipulation"
-                      >
-                        New order
-                      </Link>
-                    </div>
-                  </li>
-                ))
-              )}
-            </ul>
-          )}
-        </div>
-      ) : (
-        <div className="flex-1 flex flex-col min-h-0">
-          <div className="border-b border-border bg-background">
-            <div className="flex items-center gap-2 px-4 sm:px-6 py-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedCrop('');
-                  setDeliveryDate('');
-                  setQuery('');
-                  router.replace('/markets');
-                }}
-                className="text-sm text-primary hover:underline cursor-pointer touch-manipulation font-medium"
-              >
-                ← All crops
-              </button>
-              <span className="text-muted">·</span>
-              <CropNameLink
-                cropName={CROP_LABELS[selectedCrop as CropType]}
-                className="text-sm font-medium text-foreground truncate hover:text-primary hover:underline"
-              >
-                {CROP_LABELS[selectedCrop as CropType]}
-              </CropNameLink>
-              <Button
-                onClick={openNewOrderModal}
-                variant="outline"
-                size="sm"
-                className="ml-auto shrink-0 min-h-[2.5rem] touch-manipulation"
-              >
-                + New order
-              </Button>
-            </div>
-            <div
-              ref={dateStripRef}
-              className="overflow-x-auto border-t border-border bg-muted-bg/30 scrollbar-thin"
-              style={{ scrollbarWidth: 'thin' }}
-            >
-              <div className="flex gap-0 min-w-max px-4 sm:px-6 py-1 items-center">
-                {!ordersMatchCrop ? (
-                  <span className="text-sm text-muted py-2">Loading dates…</span>
-                ) : (
-                  (datesWithOrders.length > 0 ? datesWithOrders : (defaultDeliveryDateVal ? [defaultDeliveryDateVal] : [])).map((date) => {
-                    const selected = date === deliveryDate;
-                    return (
-                      <button
-                        key={date}
-                        ref={selected ? selectedDateRef : null}
-                        type="button"
-                        onClick={() => setDeliveryDate(date)}
-                        className={`
-                          shrink-0 px-4 py-3 text-sm font-medium whitespace-nowrap transition-colors duration-200
-                          border-b-2 -mb-px touch-manipulation
-                          ${selected
-                            ? 'text-primary border-primary'
-                            : 'text-muted border-transparent hover:text-foreground'}
-                        `}
-                      >
-                        {formatDeliveryDate(date)}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </div>
+      <div className="flex-1 overflow-auto min-h-0">
+        {loading ? (
+          <div className="flex flex-col items-center gap-3 py-16">
+            <Spinner size="lg" variant="primary" />
+            <p className="text-muted text-sm">Loading orders…</p>
           </div>
+        ) : grouped.length === 0 ? (
+          <div className="px-4 sm:px-6 py-12 text-center text-muted text-sm">
+            {cropFilter
+              ? `No open orders for ${CROP_LABELS[cropFilter as CropType] ?? cropFilter} in this view.`
+              : marketTab === 'want_buy'
+                ? 'No open sell orders right now.'
+                : 'No open buy orders right now.'}
+          </div>
+        ) : (
+          <div className="divide-y divide-border">
+            {grouped.map(([crop, cropOrders]) => (
+              <section key={crop} className="bg-card">
+                <div className="px-4 sm:px-6 py-2.5 bg-muted-bg/40 border-b border-border/80">
+                  <h2 className="text-base font-semibold text-foreground">{CROP_LABELS[crop]}</h2>
+                </div>
+                <ul className="divide-y divide-border">
+                  {cropOrders.map((order) => {
+                    const total = order.quantity * order.price;
+                    return (
+                      <li key={order.id} className="px-4 sm:px-6 py-3.5">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-xs text-muted">
+                              {marketTab === 'want_buy' ? 'Sell order' : 'Buy order'} ·{' '}
+                              {formatDeliveryDate(order.delivery_date)}
+                            </p>
+                            <p className="mt-1 font-medium text-foreground tabular-nums">
+                              {formatKg(order.quantity)} @ {formatPrice(order.price)}/kg
+                            </p>
+                          </div>
+                          <div className="shrink-0 text-right">
+                            <span className="text-xs text-muted block">Notional</span>
+                            <span className="font-data font-semibold text-foreground tabular-nums">
+                              {formatPrice(total)}
+                            </span>
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
 
-          {loading ? (
-            <div className="flex flex-col items-center gap-3 py-12">
-              <Spinner size="lg" variant="primary" />
-              <p className="text-muted text-sm">Loading orders…</p>
-            </div>
-          ) : showOrderBook ? (
-            <div className="flex-1 overflow-auto">
-              <OrderBookView
-                orders={orders}
-                cropType={selectedCrop}
-                deliveryDate={deliveryDate}
-                onUpdate={refetch}
-              />
-            </div>
-          ) : (
-            <div className="flex-1 overflow-auto px-4 sm:px-6 py-4">
-              <p className="text-muted text-sm">
-                Select a delivery date to see the order book for{' '}
-                <CropNameLink
-                  cropName={CROP_LABELS[selectedCrop as CropType]}
-                  className="font-medium text-foreground hover:text-primary hover:underline"
-                >
-                  {CROP_LABELS[selectedCrop as CropType]}
-                </CropNameLink>
-                .
-              </p>
-            </div>
-          )}
-        </div>
-      )}
-
-      <Modal
-        open={showForm}
-        onClose={() => {
-          closeNewOrderModal();
-          if (relistEnabled && selectedCrop && deliveryDate) {
-            router.replace(`/markets?crop=${encodeURIComponent(selectedCrop)}&date=${encodeURIComponent(deliveryDate)}`);
-          }
-        }}
-        title={relistEnabled ? 'Relist contract' : 'New order'}
+      {/* Floating actions — above bottom nav on mobile */}
+      <div
+        className="fixed bottom-[calc(3.5rem+env(safe-area-inset-bottom,0px)+0.25rem)] left-0 right-0 z-40 px-4 flex gap-3 pointer-events-none md:bottom-8 md:max-w-lg md:left-1/2 md:-translate-x-1/2 md:px-0"
       >
+        <button
+          type="button"
+          onClick={openBuyModal}
+          className="pointer-events-auto flex-1 rounded-xl bg-accent-red text-white font-semibold py-3.5 px-4 shadow-lg shadow-accent-red/25 hover:opacity-95 active:scale-[0.98] transition-all min-h-[3rem] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-red focus-visible:ring-offset-2"
+        >
+          Create buy order
+        </button>
+        <button
+          type="button"
+          onClick={openSellModal}
+          className="pointer-events-auto flex-1 rounded-xl bg-emerald-600 text-white font-semibold py-3.5 px-4 shadow-lg shadow-emerald-900/20 hover:opacity-95 active:scale-[0.98] transition-all min-h-[3rem] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2"
+        >
+          Create sell order
+        </button>
+      </div>
+
+      <Modal open={showBuyModal} onClose={() => setShowBuyModal(false)} title="Create buy order">
+        <div
+          className="mb-4 rounded-lg border border-border bg-muted-bg/60 px-3 py-2.5 text-sm text-foreground"
+          role="status"
+          aria-live="polite"
+          title="Live summary of your order"
+        >
+          {summarySentence(buySummary)}
+        </div>
         <OrderForm
+          forcedOrderType={OrderType.BID}
+          onValuesChange={setBuySummary}
           onSuccess={() => {
-            closeNewOrderModal();
-            refetch();
-            showToast(relistEnabled ? 'Contract relisted' : 'Order placed');
-            if (relistEnabled && selectedCrop && deliveryDate) {
-              router.replace(`/markets?crop=${encodeURIComponent(selectedCrop)}&date=${encodeURIComponent(deliveryDate)}`);
-            }
+            setShowBuyModal(false);
+            refetchAll();
+            showToast('Order placed');
           }}
-          defaultCrop={selectedCrop ? (selectedCrop as CropType) : undefined}
-          defaultDeliveryDate={deliveryDate || undefined}
-          defaultType={relistType}
-          defaultQuantityKg={relistQty}
-          defaultPricePerKg={relistPrice}
-          relistSourceOrderId={relistSourceOrderId}
-          autoFocusFirstField={newOrderAutoFocus}
-          fixedCrop={Boolean(selectedCrop)}
-          spotPriceJmdPerKg={spotPriceJmdPerKg ?? undefined}
+          autoFocusFirstField
+        />
+      </Modal>
+
+      <Modal open={showSellModal} onClose={() => setShowSellModal(false)} title="Create sell order">
+        <div
+          className="mb-4 rounded-lg border border-border bg-muted-bg/60 px-3 py-2.5 text-sm text-foreground"
+          role="status"
+          aria-live="polite"
+          title="Live summary of your order"
+        >
+          {summarySentence(sellSummary)}
+        </div>
+        <OrderForm
+          forcedOrderType={OrderType.ASK}
+          onValuesChange={setSellSummary}
+          onSuccess={() => {
+            setShowSellModal(false);
+            refetchAll();
+            showToast('Sell order posted');
+          }}
+          autoFocusFirstField
         />
       </Modal>
     </div>

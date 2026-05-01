@@ -16,6 +16,13 @@ function rowToUser(row: Record<string, unknown>): User {
     delivery_address: (row.delivery_address as string) ?? null,
     acreage: (row.acreage as number) ?? null,
     crops_produced: (row.crops_produced as string) ?? null,
+    stripe_customer_id: (row.stripe_customer_id as string) ?? null,
+    stripe_account_id: (row.stripe_account_id as string) ?? null,
+    // Default eligibility values are set in schema.sql; legacy rows that predate
+    // the migration would surface as undefined, hence the explicit fallback.
+    stripe_seller_eligible: !!(row.stripe_seller_eligible as number),
+    stripe_buyer_eligible:
+      row.stripe_buyer_eligible == null ? true : !!(row.stripe_buyer_eligible as number),
     created_at: row.created_at as string,
   };
 }
@@ -132,4 +139,54 @@ export async function approveVerification(id: string): Promise<User | undefined>
 export async function getAllUsers(): Promise<User[]> {
   const rows = (await db.all('SELECT * FROM users ORDER BY created_at')) as Record<string, unknown>[];
   return rows.map(rowToUser);
+}
+
+export async function setStripeCustomerId(
+  userId: string,
+  customerId: string
+): Promise<void> {
+  await db.run('UPDATE users SET stripe_customer_id = $1 WHERE id = $2', [
+    customerId,
+    userId,
+  ]);
+}
+
+export async function setStripeAccountId(
+  userId: string,
+  accountId: string
+): Promise<void> {
+  await db.run('UPDATE users SET stripe_account_id = $1 WHERE id = $2', [
+    accountId,
+    userId,
+  ]);
+}
+
+/** Webhook-driven from `account.updated`. */
+export async function setStripeSellerEligible(
+  accountId: string,
+  eligible: boolean
+): Promise<void> {
+  await db.run(
+    'UPDATE users SET stripe_seller_eligible = $1 WHERE stripe_account_id = $2',
+    [eligible ? 1 : 0, accountId]
+  );
+}
+
+export async function getUserByStripeAccountId(
+  accountId: string
+): Promise<User | undefined> {
+  const row = await db.get('SELECT * FROM users WHERE stripe_account_id = $1', [
+    accountId,
+  ]);
+  return row ? rowToUser(row as Record<string, unknown>) : undefined;
+}
+
+export async function getUserByStripeCustomerId(
+  customerId: string
+): Promise<User | undefined> {
+  const row = await db.get(
+    'SELECT * FROM users WHERE stripe_customer_id = $1',
+    [customerId]
+  );
+  return row ? rowToUser(row as Record<string, unknown>) : undefined;
 }

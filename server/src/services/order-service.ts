@@ -6,12 +6,12 @@ import {
   OrderStatus,
   FutureVoucher,
   UserRole,
+  PaymentRail,
 } from "../shared/types";
 import { getUserById } from "./user-service";
 import { JMD_PER_USD } from "../shared/constants";
-import { sendUsdcFromEscrow, buildUsdcTransferForBuyer } from "../solana/usdc";
 import { getEscrowKeypair, getUsdcMint } from "../solana/config";
-import { verifyUsdcTransfer } from "../solana/usdc";
+import { getDriver } from "../payments";
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -35,6 +35,7 @@ function rowToOrder(row: Record<string, unknown>): Order {
     total_amount_usdc: (row.total_amount_usdc as number) ?? undefined,
     relist_source_order_id:
       (row.relist_source_order_id as string | null) ?? undefined,
+    payment_rail: (row.payment_rail as PaymentRail) ?? PaymentRail.CRYPTO,
     created_at: row.created_at as string,
   };
 }
@@ -190,9 +191,10 @@ async function releaseFundsToSeller(
   if (!order || order.funds_released_at || order.refunded_at) return;
   const seller = await getUserById(getSellerId(order));
   if (!seller?.address) return;
-  await sendUsdcFromEscrow({
-    recipientWallet: seller.address,
-    amountSmallestUnit,
+  await getDriver(order.payment_rail).releaseToSeller({
+    orderId,
+    sellerWallet: seller.address,
+    amountUnits: amountSmallestUnit,
   });
   const now = new Date().toISOString();
   await db.run("UPDATE orders SET funds_released_at = $1 WHERE id = $2", [
@@ -393,8 +395,17 @@ export async function createOrder(
 }
 
 /**
- * Prepare a BID order: return orderId and serialized USDC transfer tx.
- * Caller signs and sends the tx, then calls confirmBidOrder with the signature.
+ * Prepare a BID order on the requested rail. Returns rail-appropriate payload:
+ *   - CRYPTO: `serializedTransaction` (base64 USDC transfer), `escrowAddress`,
+ *     `usdcMint`. Caller signs and sends, then calls confirmBidOrder with the
+ *     tx signature.
+ *   - STRIPE: `clientSecret` (PaymentIntent), `paymentIntentId`. Caller
+ *     completes via PaymentElement, then calls confirmBidOrder with the
+ *     PaymentIntent id as the proof.
+ *
+ * `amountUsdc` always carries the USDC smallest-unit amount for crypto rail
+ * compatibility. On the Stripe rail, `amountCents` is also returned for
+ * client display.
  */
 export async function prepareBidOrder(
   creatorId: string,
@@ -404,18 +415,26 @@ export async function prepareBidOrder(
     quantity: number;
     delivery_date: string;
     relist_source_order_id?: string;
+    payment_rail?: PaymentRail;
   },
   creatorWallet: string,
 ): Promise<{
   orderId?: string;
+  payment_rail?: PaymentRail;
+  // Crypto rail
   serializedTransaction?: string;
   amountUsdc?: number;
   escrowAddress?: string;
   usdcMint?: string;
+  // Stripe rail
+  clientSecret?: string;
+  paymentIntentId?: string;
+  amountCents?: number;
   error?: string;
 }> {
   const user = await getUserById(creatorId);
   if (!user) return { error: "User not found" };
+  const rail = data.payment_rail ?? PaymentRail.CRYPTO;
 
   if (data.relist_source_order_id) {
     const validation = await validateRelistSourceOrder({
@@ -429,21 +448,47 @@ export async function prepareBidOrder(
     if (validation.error) return { error: validation.error };
   }
 
+  // USDC and USD cents are computed from the same JMD source so both rails
+  // settle to economically-equivalent amounts. We persist whichever applies
+  // to this order on confirmBidOrder via total_amount_usdc.
   const amountUsdc = Math.round(
     (data.price / JMD_PER_USD) * data.quantity * 1e6,
   );
   if (amountUsdc <= 0) return { error: "Invalid order amount" };
+  const amountCents = Math.round(
+    (data.price / JMD_PER_USD) * data.quantity * 100,
+  );
 
   try {
     const orderId = uuid();
+    if (rail === PaymentRail.STRIPE) {
+      const prepared = await getDriver(PaymentRail.STRIPE).prepareEscrowFunding({
+        orderId,
+        payerWallet: creatorWallet,
+        payerUserId: creatorId,
+        amountUnits: amountCents,
+      });
+      return {
+        orderId,
+        payment_rail: PaymentRail.STRIPE,
+        clientSecret: prepared.clientPayload,
+        paymentIntentId: prepared.reference,
+        amountCents,
+        // amountUsdc kept on response for client compat / display.
+        amountUsdc,
+      };
+    }
     const escrow = getEscrowKeypair();
-    const serializedTransaction = await buildUsdcTransferForBuyer({
-      buyerWallet: creatorWallet,
-      amountSmallestUnit: amountUsdc,
+    const prepared = await getDriver(PaymentRail.CRYPTO).prepareEscrowFunding({
+      orderId,
+      payerWallet: creatorWallet,
+      payerUserId: creatorId,
+      amountUnits: amountUsdc,
     });
     return {
       orderId,
-      serializedTransaction,
+      payment_rail: PaymentRail.CRYPTO,
+      serializedTransaction: prepared.clientPayload,
       amountUsdc,
       escrowAddress: escrow.publicKey.toBase58(),
       usdcMint: getUsdcMint(),
@@ -455,35 +500,52 @@ export async function prepareBidOrder(
 }
 
 /**
- * Confirm BID order after creator has sent USDC to escrow: verify tx and insert order.
+ * Confirm BID order after creator has funded escrow on the chosen rail.
+ * For CRYPTO: `proof` is the tx signature; we verify on-chain.
+ * For STRIPE: `proof` is the PaymentIntent id; we read the local payments
+ *   row written by the webhook. If the row hasn't reached SUCCEEDED yet,
+ *   we return `pending: true` so the client knows to poll.
+ *
+ * `txSignature` is kept as a back-compat alias for `proof` so existing
+ * crypto-only clients don't need to change their request shape.
  */
 export async function confirmBidOrder(
   creatorId: string,
   data: {
     orderId: string;
-    txSignature: string;
+    txSignature?: string;
+    proof?: string;
+    payment_rail?: PaymentRail;
     crop_type: string;
     price: number;
     quantity: number;
     delivery_date: string;
     relist_source_order_id?: string;
   },
-): Promise<{ order?: Order; error?: string }> {
+): Promise<{ order?: Order; pending?: boolean; error?: string }> {
   const user = await getUserById(creatorId);
   if (!user) return { error: "User not found" };
   if (!user.address) return { error: "Wallet address not found" };
 
-  const amountUsdc = Math.round(
-    (data.price / JMD_PER_USD) * data.quantity * 1e6,
-  );
-  if (amountUsdc <= 0) return { error: "Invalid order amount" };
+  const rail = data.payment_rail ?? PaymentRail.CRYPTO;
+  const proof = data.proof ?? data.txSignature;
+  if (!proof) return { error: "Payment proof is required" };
 
-  const verification = await verifyUsdcTransfer({
-    txSignature: data.txSignature,
-    expectedFromWallet: user.address,
-    expectedAmountUsdc: amountUsdc,
+  const amountUnits =
+    rail === PaymentRail.STRIPE
+      ? Math.round((data.price / JMD_PER_USD) * data.quantity * 100)
+      : Math.round((data.price / JMD_PER_USD) * data.quantity * 1e6);
+  if (amountUnits <= 0) return { error: "Invalid order amount" };
+
+  const verification = await getDriver(rail).verifyEscrowFunding({
+    proof,
+    payerWallet: user.address,
+    amountUnits,
   });
   if (!verification.verified) {
+    if (verification.status === "PENDING") {
+      return { pending: true };
+    }
     return {
       error:
         "Payment verification failed. Ensure the transaction succeeded and try again.",
@@ -491,12 +553,18 @@ export async function confirmBidOrder(
   }
 
   const existing = await getOrderById(data.orderId);
-  if (existing) return { error: "Order already created" };
+  if (existing) return { order: existing };
 
+  // total_amount_usdc remains the canonical platform-side amount in USDC
+  // smallest units, regardless of rail, so downstream code reading
+  // total_amount_usdc keeps working unchanged.
+  const amountUsdc = Math.round(
+    (data.price / JMD_PER_USD) * data.quantity * 1e6,
+  );
   const now = new Date().toISOString();
   await db.run(
-    `INSERT INTO orders (id, creator_id, crop_type, type, price, quantity, delivery_date, status, total_amount_usdc, escrow_funded_at, relist_source_order_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    `INSERT INTO orders (id, creator_id, crop_type, type, price, quantity, delivery_date, status, total_amount_usdc, escrow_funded_at, relist_source_order_id, payment_rail)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
     [
       data.orderId,
       creatorId,
@@ -509,6 +577,7 @@ export async function confirmBidOrder(
       amountUsdc,
       now,
       data.relist_source_order_id ?? null,
+      rail,
     ],
   );
   return { order: (await getOrderById(data.orderId))! };
@@ -521,10 +590,16 @@ export async function initiateFillForPayment(
   orderId: string,
   buyerWallet: string,
 ): Promise<{
+  payment_rail?: PaymentRail;
+  // Crypto rail
   escrowAddress?: string;
   amountUsdc?: number;
   usdcMint?: string;
   serializedTransaction?: string;
+  // Stripe rail
+  clientSecret?: string;
+  paymentIntentId?: string;
+  amountCents?: number;
   error?: string;
 }> {
   const order = await getOrderById(orderId);
@@ -568,16 +643,37 @@ export async function initiateFillForPayment(
   }
 
   try {
+    if (order.payment_rail === PaymentRail.STRIPE) {
+      const amountCents = Math.round(
+        (order.price / JMD_PER_USD) * order.quantity * 100,
+      );
+      const prepared = await getDriver(PaymentRail.STRIPE).prepareEscrowFunding({
+        orderId,
+        payerWallet: buyerWallet,
+        payerUserId: userId,
+        amountUnits: amountCents,
+      });
+      return {
+        payment_rail: PaymentRail.STRIPE,
+        clientSecret: prepared.clientPayload,
+        paymentIntentId: prepared.reference,
+        amountCents,
+        amountUsdc,
+      };
+    }
     const escrow = getEscrowKeypair();
-    const serializedTransaction = await buildUsdcTransferForBuyer({
-      buyerWallet,
-      amountSmallestUnit: amountUsdc,
+    const prepared = await getDriver(PaymentRail.CRYPTO).prepareEscrowFunding({
+      orderId,
+      payerWallet: buyerWallet,
+      payerUserId: userId,
+      amountUnits: amountUsdc,
     });
     return {
+      payment_rail: PaymentRail.CRYPTO,
       escrowAddress: escrow.publicKey.toBase58(),
       amountUsdc,
       usdcMint: getUsdcMint(),
-      serializedTransaction,
+      serializedTransaction: prepared.clientPayload,
     };
   } catch (e) {
     await db.run(
@@ -745,8 +841,13 @@ async function finalizeRelistedOrderFill(args: {
 export async function confirmFillWithPayment(
   userId: string,
   orderId: string,
-  txSignature: string,
-): Promise<{ order?: Order; voucher?: FutureVoucher; error?: string }> {
+  proofOrTxSignature: string,
+): Promise<{
+  order?: Order;
+  voucher?: FutureVoucher;
+  pending?: boolean;
+  error?: string;
+}> {
   const order = await getOrderById(orderId);
   if (!order) return { error: "Order not found" };
   if (order.status !== OrderStatus.OPEN) return { error: "Order is not open" };
@@ -772,16 +873,28 @@ export async function confirmFillWithPayment(
 
   const buyer = await getUserById(userId);
   if (!buyer?.address) return { error: "Wallet address not found" };
+  // total_amount_usdc remains the canonical platform-side amount in USDC
+  // smallest units regardless of rail, so downstream voucher/relist logic
+  // keeps working unchanged.
   const amountUsdc = Math.round(
     (order.price / JMD_PER_USD) * order.quantity * 1e6,
   );
+  const amountUnits =
+    order.payment_rail === PaymentRail.STRIPE
+      ? Math.round((order.price / JMD_PER_USD) * order.quantity * 100)
+      : amountUsdc;
 
-  const verification = await verifyUsdcTransfer({
-    txSignature,
-    expectedFromWallet: buyer.address,
-    expectedAmountUsdc: amountUsdc,
+  const verification = await getDriver(order.payment_rail).verifyEscrowFunding({
+    proof: proofOrTxSignature,
+    payerWallet: buyer.address,
+    amountUnits,
   });
   if (!verification.verified) {
+    if (verification.status === "PENDING") {
+      // Keep the reservation; the client will poll. We do NOT clear
+      // pending_fill_by because the buyer has not yet paid (or is mid-3DS).
+      return { pending: true };
+    }
     await db.run(
       "UPDATE orders SET pending_fill_by = NULL, pending_fill_expires_at = NULL WHERE id = $1",
       [orderId],
@@ -901,9 +1014,10 @@ export async function cancelOrder(
       return { error: "Invalid order amount" };
     }
     try {
-      await sendUsdcFromEscrow({
-        recipientWallet: creator.address,
-        amountSmallestUnit: amount,
+      await getDriver(order.payment_rail).refundToBuyer({
+        orderId,
+        buyerWallet: creator.address,
+        amountUnits: amount,
       });
     } catch (e) {
       console.error("cancelOrder: refund failed", e);
@@ -983,10 +1097,10 @@ export async function fundEscrow(
     return { error: "Transaction signature is required to fund escrow" };
   }
 
-  const verification = await verifyUsdcTransfer({
-    txSignature,
-    expectedFromWallet: buyer.address,
-    expectedAmountUsdc: amountUsdc,
+  const verification = await getDriver(order.payment_rail).verifyEscrowFunding({
+    proof: txSignature,
+    payerWallet: buyer.address,
+    amountUnits: amountUsdc,
   });
   if (!verification.verified)
     return { error: "Transaction verification failed" };
@@ -1100,9 +1214,10 @@ export async function resolveDispute(
     }
     const buyer = await getUserById(getBuyerId(order));
     if (!buyer?.address) return { error: "Buyer wallet address not found" };
-    await sendUsdcFromEscrow({
-      recipientWallet: buyer.address,
-      amountSmallestUnit: amount,
+    await getDriver(order.payment_rail).refundToBuyer({
+      orderId,
+      buyerWallet: buyer.address,
+      amountUnits: amount,
     });
     const now = new Date().toISOString();
     await db.run("UPDATE orders SET refunded_at = $1 WHERE id = $2", [

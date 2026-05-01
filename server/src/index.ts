@@ -11,6 +11,7 @@ import { createAnalyticsRouter } from './routes/analytics';
 import { createMarketRouter } from './routes/market';
 import { createVouchersRouter } from './routes/vouchers';
 import { createSolanaRpcRouter } from './routes/solana-rpc';
+import { createStripeWebhooksRouter } from './routes/stripe-webhooks';
 import { setupSocketHandlers } from './socket/handlers';
 
 // Import db to trigger schema creation
@@ -42,10 +43,17 @@ const io = new SocketServer(server, {
 });
 
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:3000' }));
+
+// Stripe webhooks MUST be registered BEFORE express.json() because Stripe's
+// signature scheme verifies the raw request body byte-for-byte. The router
+// applies its own express.raw() middleware at the route level. authMiddleware
+// is also intentionally bypassed here because Stripe authenticates the call
+// via the signature, not via our own auth header.
+app.use('/api/webhooks/stripe', createStripeWebhooksRouter(io));
+
 app.use(express.json());
 app.use(authMiddleware);
 
-// Routes
 app.use('/api/auth', createAuthRouter());
 app.use('/api/orders', createOrdersRouter(io));
 app.use('/api/users', createUsersRouter());

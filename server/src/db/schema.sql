@@ -13,6 +13,10 @@ CREATE TABLE IF NOT EXISTS users (
   delivery_address TEXT,
   acreage REAL,
   crops_produced TEXT,
+  stripe_customer_id TEXT,
+  stripe_account_id TEXT,
+  stripe_seller_eligible SMALLINT NOT NULL DEFAULT 0,
+  stripe_buyer_eligible SMALLINT NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -62,7 +66,24 @@ CREATE TABLE IF NOT EXISTS orders (
   relist_source_order_id TEXT REFERENCES orders(id),
   pending_fill_by TEXT,
   pending_fill_expires_at TIMESTAMPTZ,
+  payment_rail TEXT NOT NULL DEFAULT 'CRYPTO' CHECK (payment_rail IN ('CRYPTO', 'STRIPE')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id),
+  rail TEXT NOT NULL CHECK (rail IN ('CRYPTO', 'STRIPE')),
+  kind TEXT NOT NULL CHECK (kind IN ('ESCROW_FUND', 'RELEASE', 'REFUND')),
+  status TEXT NOT NULL CHECK (status IN ('PENDING', 'SUCCEEDED', 'FAILED', 'CANCELLED')),
+  external_id TEXT,
+  amount_units BIGINT NOT NULL,
+  currency TEXT NOT NULL,
+  idempotency_key TEXT,
+  user_id TEXT REFERENCES users(id),
+  error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS vouchers (
@@ -86,3 +107,13 @@ CREATE INDEX IF NOT EXISTS idx_crops_category ON crops(category);
 CREATE INDEX IF NOT EXISTS idx_crops_common_name ON crops(common_name);
 CREATE INDEX IF NOT EXISTS idx_vouchers_owner ON vouchers(owner_id);
 CREATE INDEX IF NOT EXISTS idx_vouchers_listed ON vouchers(is_listed);
+CREATE INDEX IF NOT EXISTS idx_payments_order_kind ON payments(order_id, kind);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_external_id
+  ON payments(external_id) WHERE external_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_idempotency_key
+  ON payments(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_stripe_customer_id
+  ON users(stripe_customer_id) WHERE stripe_customer_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_stripe_account_id
+  ON users(stripe_account_id) WHERE stripe_account_id IS NOT NULL;
