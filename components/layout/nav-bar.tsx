@@ -18,7 +18,6 @@ const NAV_LINKS = [
   { href: "/dashboard", label: "Dashboard" },
   { href: "/funds", label: "Funds" },
   { href: "/deliveries", label: "Contracts" },
-  { href: "/crops", label: "Crops" },
   { href: "/profile", label: "Profile" },
 ];
 

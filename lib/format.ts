@@ -63,6 +63,12 @@ export function formatDeliveryDate(date: string): string {
   return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+/** Long form for inline summaries: "May 15, 2026". */
+export function formatDeliveryDateLong(date: string): string {
+  const d = new Date(date + 'T12:00:00');
+  return d.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+}
+
 export function formatDeliveryMonth(month: string): string {
   const [year, m] = month.split('-');
   const d = new Date(parseInt(year), parseInt(m) - 1);
